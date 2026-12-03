@@ -14,6 +14,7 @@
 #include "GameFramework/WorldSettings.h"
 #include "IXRSystemAssets.h"
 #include "Components/StaticMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "MotionDelayBuffer.h"
 #include "UObject/VRObjectVersion.h"
 #include "UObject/UObjectGlobals.h" // for FindObject<>
@@ -81,6 +82,60 @@ namespace {
 	/** This is to prevent destruction of motion controller components while they are
 	in the middle of being accessed by the render thread */
 	FCriticalSection CritSect;
+
+	/** Radius around the component origin that holds every collision shape a component sweep tests, at any rotation.
+	Returns 0 when there are no valid bodies to measure. */
+	float GetSweepShapeRadius(UPrimitiveComponent* Prim)
+	{
+		FVector Farthest = FVector::ZeroVector;
+
+		auto AddBody = [&Farthest](const FBodyInstance* Body)
+		{
+			if (Body && Body->IsValidBodyInstance())
+			{
+				const FBox LocalBox = Body->GetBodyBoundsLocal();
+				if (LocalBox.IsValid)
+				{
+					Farthest.X = FMath::Max(Farthest.X, FMath::Max(FMath::Abs(LocalBox.Min.X), FMath::Abs(LocalBox.Max.X)));
+					Farthest.Y = FMath::Max(Farthest.Y, FMath::Max(FMath::Abs(LocalBox.Min.Y), FMath::Abs(LocalBox.Max.Y)));
+					Farthest.Z = FMath::Max(Farthest.Z, FMath::Max(FMath::Abs(LocalBox.Min.Z), FMath::Abs(LocalBox.Max.Z)));
+				}
+			}
+		};
+
+		// The engine sweeps every body of a skeletal mesh from the component origin
+		if (const USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(Prim))
+		{
+			for (const FBodyInstance* Body : SkelComp->Bodies)
+			{
+				AddBody(Body);
+			}
+		}
+		else
+		{
+			AddBody(Prim->GetBodyInstance());
+		}
+
+		return (float)Farthest.Size();
+	}
+
+	/** Broad check for the hybrid with sweep grip: one box overlap around everything the component sweeps can touch between Start and End.
+	False means no sweep can block, true means the full sweeps still need to run. */
+	bool HybridSweepMayBlock(const UWorld* World, UPrimitiveComponent* Prim, const FVector& Start, const FVector& End, const FComponentQueryParams& Params)
+	{
+		if (!World || !Prim || Prim->IsZeroExtent())
+			return true;
+
+		const float Radius = GetSweepShapeRadius(Prim);
+		if (Radius <= UE_KINDA_SMALL_NUMBER)
+			return true;
+
+		FBox SweepBox(Start, Start);
+		SweepBox += End;
+		SweepBox = SweepBox.ExpandBy(Radius + 1.0f);
+
+		return World->OverlapBlockingTestByChannel(SweepBox.GetCenter(), FQuat::Identity, Prim->GetCollisionObjectType(), FCollisionShape::MakeBox(SweepBox.GetExtent()), Params, FCollisionResponseParams(Prim->GetCollisionResponseToChannels()));
+	}
 
 } // anonymous namespace
 
@@ -5630,6 +5685,11 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 						if (Grip->bLockHybridGrip)
 						{
 							Grip->bColliding = true;
+						}
+						// Cheap box check first, if nothing blocking is near the sweep path then neither sweep below can hit
+						else if (!HybridSweepMayBlock(GetWorld(), root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), Params))
+						{
+							Grip->bColliding = false;
 						}
 						// Check our target rotation
 						else if (GetWorld()->ComponentSweepMulti(Hits, root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), WorldTransform.GetRotation(), Params) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
