@@ -1224,7 +1224,7 @@ void UGripMotionControllerComponent::SetGripStiffnessAndDamping(
 		DIRTY_GRIPPED_OBJECTS();
 
 		Result = EBPVRResultSwitch::OnSucceeded;
-		SetGripConstraintStiffnessAndDamping(&GrippedObjects[fIndex]);
+		SetGripConstraintStiffnessAndDamping(&GrippedObjects[fIndex], !GrippedObjects[fIndex].bColliding);
 		//return;
 	}
 	else
@@ -1251,7 +1251,7 @@ void UGripMotionControllerComponent::SetGripStiffnessAndDamping(
 			DIRTY_LOCALLY_GRIPPED_OBJECTS();
 
 			Result = EBPVRResultSwitch::OnSucceeded;
-			SetGripConstraintStiffnessAndDamping(&LocallyGrippedObjects[fIndex]);
+			SetGripConstraintStiffnessAndDamping(&LocallyGrippedObjects[fIndex], !LocallyGrippedObjects[fIndex].bColliding);
 		//	return;
 		}
 	}
@@ -5542,16 +5542,13 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 							return true;
 						});
 
+						bool bWasColliding = Grip->bColliding;
+
 						TArray<FHitResult> Hits;
 						// Checking both current and next position for overlap using this grip type
 						// Switched over to component sweep because it picks up on pivot offsets without me manually calculating it
 						if (Grip->bLockHybridGrip)
 						{
-							if (!Grip->bColliding)
-							{
-								SetGripConstraintStiffnessAndDamping(Grip, false);
-							}
-
 							Grip->bColliding = true;
 						}
 						else if (GetWorld()->ComponentSweepMulti(Hits, root, root->GetComponentLocation(), WorldTransform.GetLocation(), WorldTransform.GetRotation(), Params) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
@@ -5564,8 +5561,6 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 
 							if (CollisionIgnoreSubsystem->HasCollisionIgnorePairs())
 							{
-
-								bool bOriginalColliding = Grip->bColliding;
 								// Pre-set this so it falls back to false if none of these hits are valid
 								Grip->bColliding = false;
 
@@ -5573,42 +5568,20 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 								{
 									if (Hit.bBlockingHit && !CollisionIgnoreSubsystem->AreComponentsIgnoringCollisions(root, Hit.Component.Get()))
 									{
-										if (!bOriginalColliding)
-										{
-											SetGripConstraintStiffnessAndDamping(Grip, false);
-										}
 										Grip->bColliding = true;
 										break;
 									}
 								}
-
-								if (!Grip->bColliding)
-								{
-									if (bOriginalColliding)
-									{
-										SetGripConstraintStiffnessAndDamping(Grip, true);
-									}
-								}
-
-
-							}
-							else
-							{
-								if (!Grip->bColliding)
-								{
-									SetGripConstraintStiffnessAndDamping(Grip, false);
-								}
-								//Grip->bColliding = true;
 							}
 						}
 						else
 						{
-							if (Grip->bColliding)
-							{
-								SetGripConstraintStiffnessAndDamping(Grip, true);
-							}
-
 							Grip->bColliding = false;
+						}
+
+						if (Grip->bColliding != bWasColliding)
+						{
+							SetGripConstraintStiffnessAndDamping(Grip, !Grip->bColliding);
 						}
 
 					}break;
@@ -6741,7 +6714,7 @@ bool UGripMotionControllerComponent::SetUpPhysicsHandle(const FBPActorGripInform
 			}
 			else
 			{
-				if (NewGrip.GripCollisionType == EGripCollisionType::InteractiveHybridCollisionWithPhysics)
+				if (NewGrip.GripCollisionType == EGripCollisionType::InteractiveHybridCollisionWithPhysics && !NewGrip.bColliding)
 				{
 					// Do not effect damping, just increase stiffness so that it is stronger
 					// Default multiplier
@@ -6940,7 +6913,7 @@ bool UGripMotionControllerComponent::SetGripConstraintStiffnessAndDamping(const 
 					}
 					else
 					{
-						if (Grip->GripCollisionType == EGripCollisionType::InteractiveHybridCollisionWithPhysics)
+						if (bUseHybridMultiplier && Grip->GripCollisionType == EGripCollisionType::InteractiveHybridCollisionWithPhysics)
 						{
 							// Do not effect damping, just increase stiffness so that it is stronger
 							// Default multiplier
