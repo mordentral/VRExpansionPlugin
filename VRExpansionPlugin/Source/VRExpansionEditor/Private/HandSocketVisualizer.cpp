@@ -275,12 +275,15 @@ void FHandSocketVisualizer::DrawVisualization(const UActorComponent* Component, 
 				}
 			}
 
-			// Scale into our parents space as that is actually what the range is based on			
-			FBox BoxToDraw = FBox::BuildAABB(FVector::ZeroVector, FVector(RangeVisualization) * HandComponent->GetAttachParent()->GetComponentScale());
-			BoxToDraw.Min += HandComponent->GetComponentLocation();
-			BoxToDraw.Max += HandComponent->GetComponentLocation();
+			if (USceneComponent* ParentComp = HandComponent->GetAttachParent())
+			{
+				// Scale into our parents space as that is actually what the range is based on			
+				FBox BoxToDraw = FBox::BuildAABB(FVector::ZeroVector, FVector(RangeVisualization) * ParentComp->GetComponentScale());
+				BoxToDraw.Min += HandComponent->GetComponentLocation();
+				BoxToDraw.Max += HandComponent->GetComponentLocation();
 
-			DrawWireBox(PDI, BoxToDraw, FColor::Green, 0.0f);
+				DrawWireBox(PDI, BoxToDraw, FColor::Green, 0.0f);
+			}
 		}
 	}
 }
