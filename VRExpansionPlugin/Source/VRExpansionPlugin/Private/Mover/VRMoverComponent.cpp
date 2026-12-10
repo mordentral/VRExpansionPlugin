@@ -164,13 +164,13 @@ void AVRMoverBasePawn::BeginPlay()
 		{
 			// Add the persistant HMDlayered move addition
 			TSharedPtr<FLayeredMove_VRMovement> VRMoveLayer = MakeShared<FLayeredMove_VRMovement>();
-			CharacterMotionComponent->QueueLayeredMove(VRMoveLayer);
+			CharacterMotionComponent->QueueLayeredMove(FQueueLayeredMoveParams(VRMoveLayer));
 		}
 	}
 }
 
 
-UPrimitiveComponent* AVRMoverBasePawn::GetMovementBase() const
+UObject* AVRMoverBasePawn::GetMovementBaseObject() const
 {
 	return CharacterMotionComponent ? CharacterMotionComponent->GetMovementBase() : nullptr;
 }

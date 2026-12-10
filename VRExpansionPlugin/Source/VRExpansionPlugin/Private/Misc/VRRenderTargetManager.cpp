@@ -24,6 +24,10 @@
 #include "Serialization/ArchiveLoadCompressedProxy.h"
 #include "Materials/Material.h"
 #include "Net/UnrealNetwork.h"
+#include "RHIGPUReadback.h"
+#include "RenderingThread.h"
+#include "Math/Float16.h"
+#include <atomic>
 
 // Iris
 #include "Serializers/SerializerHelpers.h"
@@ -62,15 +66,98 @@ namespace RLE_Funcs
 	static bool RLEEncodeBuffer(DataType* BufferToEncode, uint32 EncodeLength, TArray<uint8>* EncodedLine);
 
 	template <typename DataType>
-	static void RLEDecodeLine(TArray<uint8>* LineToDecode, TArray<DataType>* DecodedLine, bool bCompressed);
+	static void RLEDecodeLine(TArray<uint8>* LineToDecode, TArray<DataType>* DecodedLine, bool bCompressed, uint32 MaxDecodedNum = MAX_uint32);
 
 	template <typename DataType>
-	static void RLEDecodeLine(const uint8* LineToDecode, uint32 Num, TArray<DataType>* DecodedLine, bool bCompressed);
+	static void RLEDecodeLine(const uint8* LineToDecode, uint32 Num, TArray<DataType>* DecodedLine, bool bCompressed, uint32 MaxDecodedNum = MAX_uint32);
 
 	static inline void RLEWriteContinueFlag(uint32 Count, uint8** loc);
 
 	template <typename DataType>
 	static inline void RLEWriteRunFlag(uint32 Count, uint8** loc, TArray<DataType>& Data, bool bCompressed);
+}
+
+// Largest replicated texture dimension accepted when decoding a received render target
+static constexpr int32 VRRenderTargetMaxReplicatedDimension = 16384;
+
+// Pending CPU copy of the render target (for catching up newly relevant clients), shared with the render thread
+struct FVRRenderTargetReadbackRequest
+{
+	enum class EState : uint8 { Pending, Complete, Failed };
+
+	TUniquePtr<FRHIGPUTextureReadback> Readback;
+	FIntPoint Size = FIntPoint::ZeroValue;
+	EPixelFormat PixelFormat = PF_Unknown;
+	TArray<uint16> Pixels565; // Written on the render thread, read on the game thread once Complete
+	std::atomic<EState> State{ EState::Pending };
+	std::atomic<bool> bPollInFlight{ false };
+};
+
+namespace VRRenderTargetReadback
+{
+	static uint16 To565(const FColor& Col)
+	{
+		return static_cast<uint16>((Col.R >> 3) << 11 | (Col.G >> 2) << 5 | (Col.B >> 3));
+	}
+
+	// Same result as ReadSurfaceData with RCM_UNorm (RHISurfaceDataConversion.h) followed by the 565 packing.
+	// The manager creates its render target as half float RGBA, BGRA8 covers an RHI substituting the format.
+	static bool ConvertTo565(EPixelFormat Format, int32 Width, int32 Height, const uint8* In, uint32 SrcPitch, TArray<uint16>& Out)
+	{
+		if (!In || Width <= 0 || Height <= 0 || (Format != PF_FloatRGBA && Format != PF_B8G8R8A8))
+		{
+			return false;
+		}
+
+		Out.SetNumUninitialized(Width * Height);
+		uint16* Dest = Out.GetData();
+
+		if (Format == PF_B8G8R8A8)
+		{
+			for (int32 Y = 0; Y < Height; Y++)
+			{
+				const FColor* Src = reinterpret_cast<const FColor*>(In + Y * SrcPitch);
+				for (int32 X = 0; X < Width; X++)
+				{
+					*Dest++ = To565(Src[X]);
+				}
+			}
+			return true;
+		}
+
+		// Half float RGBA: range compressed to the image min / max, then converted to gamma space
+		float MinC[3] = { 0.0f, 0.0f, 0.0f };
+		float MaxC[3] = { 1.0f, 1.0f, 1.0f };
+
+		for (int32 Y = 0; Y < Height; Y++)
+		{
+			const FFloat16* Src = reinterpret_cast<const FFloat16*>(In + Y * SrcPitch);
+			for (int32 X = 0; X < Width * 4; X += 4)
+			{
+				for (int32 C = 0; C < 3; C++)
+				{
+					const float V = Src[X + C];
+					MinC[C] = FMath::Min(MinC[C], V);
+					MaxC[C] = FMath::Max(MaxC[C], V);
+				}
+			}
+		}
+
+		for (int32 Y = 0; Y < Height; Y++)
+		{
+			const FFloat16* Src = reinterpret_cast<const FFloat16*>(In + Y * SrcPitch);
+			for (int32 X = 0; X < Width * 4; X += 4)
+			{
+				const FLinearColor Linear(
+					((float)Src[X] - MinC[0]) / (MaxC[0] - MinC[0]),
+					((float)Src[X + 1] - MinC[1]) / (MaxC[1] - MinC[1]),
+					((float)Src[X + 2] - MinC[2]) / (MaxC[2] - MinC[2]),
+					1.0f);
+				*Dest++ = To565(Linear.ToFColor(true));
+			}
+		}
+		return true;
+	}
 }
 
 UVRRenderTargetManager::UVRRenderTargetManager(const FObjectInitializer& ObjectInitializer)
@@ -94,6 +181,7 @@ UVRRenderTargetManager::UVRRenderTargetManager(const FObjectInitializer& ObjectI
 
 	bInitiallyReplicateTexture = false;
 	bIsLoadingTextureBuffer = false;
+	bRenderTargetChangedSinceStore = true;
 
 	OwnerIDCounter = 0;
 }
@@ -210,10 +298,17 @@ void UVRRenderTargetManager::DrawOperation(UCanvas* Canvas, const FRenderManager
 	}break;
 	case ERenderManagerOperationType::Op_TexDraw:
 	{
-		if (Operation.Texture && Operation.Texture->GetResource())
+		// Soft reference, load it if this machine doesn't have it yet
+		UTexture2D* OpTexture = Operation.Texture.Get();
+		if (!OpTexture && !Operation.Texture.IsNull())
+		{
+			OpTexture = Operation.Texture.LoadSynchronous();
+		}
+
+		if (OpTexture && OpTexture->GetResource())
 		{
 			//FTexture* RenderTextureResource = (RenderBase) ? RenderBase->Resource : GWhiteTexture;
-			FCanvasTileItem TileItem(Operation.P1, Operation.Texture->GetResource(), FVector2D(Operation.Texture->GetSizeX(), Operation.Texture->GetSizeY()), FVector2D(0, 0), FVector2D(1.f, 1.f), ClearColor);
+			FCanvasTileItem TileItem(Operation.P1, OpTexture->GetResource(), FVector2D(OpTexture->GetSizeX(), OpTexture->GetSizeY()), FVector2D(0, 0), FVector2D(1.f, 1.f), FLinearColor::White);
 			TileItem.BlendMode = FCanvas::BlendToSimpleElementBlend(EBlendMode::BLEND_Translucent);
 			Canvas->DrawItem(TileItem);
 		}
@@ -300,17 +395,23 @@ void UVRRenderTargetManager::DrawOperations()
 	if (!World || !World->GetBegunPlay())
 		return;
 
-	// Reference to the Render Target resource
-	FTextureRenderTargetResource* RenderTargetResource = RenderTarget->GameThread_GetRenderTargetResource();
-
-	if (!RenderTargetResource)
+	if (!IsValid(RenderTarget))
 	{
 		RenderOperationStore.Empty();
 		return;
 	}
 
+	// Reference to the Render Target resource
+	FTextureRenderTargetResource* RenderTargetResource = RenderTarget->GameThread_GetRenderTargetResource();
+
 	// Retrieve a UCanvas form the world to avoid creating a new one each time
 	UCanvas* CanvasToUse = World->GetCanvasForDrawMaterialToRenderTarget();
+
+	if (!RenderTargetResource || !CanvasToUse)
+	{
+		RenderOperationStore.Empty();
+		return;
+	}
 
 	// Creates a new FCanvas for rendering
 	FCanvas RenderCanvas(
@@ -323,8 +424,13 @@ void UVRRenderTargetManager::DrawOperations()
 	CanvasToUse->Init(RenderTarget->SizeX, RenderTarget->SizeY, nullptr, &RenderCanvas);
 	CanvasToUse->Update();
 
-	if (CanvasToUse)
 	{
+		if (RenderOperationStore.Num() > 0)
+		{
+			// The stored snapshot for newly relevant clients is out of date now
+			bRenderTargetChangedSinceStore = true;
+		}
+
 		for (const FRenderManagerOperation& opt : RenderOperationStore)
 		{
 			DrawOperation(CanvasToUse, opt);
@@ -399,22 +505,11 @@ void ARenderTargetReplicationProxy::SendLocalDrawOperations_Implementation(const
 	}
 }
 
-void ARenderTargetReplicationProxy::ReceiveTexture_Implementation(const FBPVRReplicatedTextureStore& TextureData)
-{
-	if (IsValid(OwningManager))
-	{
-		OwningManager->RenderTargetStore = TextureData;
-		//GEngine->AddOnScreenDebugMessage(-1, 5.f, FColor::Orange, FString::Printf(TEXT("Recieved Texture, byte count: %i"), TextureData.PackedData.Num()));
-		OwningManager->DeCompressRenderTarget2D();
-	}
-}
-
-void ARenderTargetReplicationProxy::InitTextureSend_Implementation(int32 Width, int32 Height, int32 TotalDataCount, int32 BlobCount, EPixelFormat PixelFormat, bool bIsZipped/*, bool bIsJPG*/)
+void ARenderTargetReplicationProxy::InitTextureSend_Implementation(int32 Width, int32 Height, int32 TotalDataCount, int32 BlobCount, EPixelFormat PixelFormat, bool bIsZipped)
 {
 	TextureStore.Reset();
 	TextureStore.PixelFormat = PixelFormat;
 	TextureStore.bIsZipped = bIsZipped;
-	//TextureStore.bJPG = bIsJPG;
 	TextureStore.Width = Width;
 	TextureStore.Height = Height;
 
@@ -456,7 +551,7 @@ void ARenderTargetReplicationProxy::SendInitMessage()
 {
 	int32 TotalBlobs = TextureStore.PackedData.Num() / TextureBlobSize + (TextureStore.PackedData.Num() % TextureBlobSize > 0 ? 1 : 0);
 
-	InitTextureSend(TextureStore.Width, TextureStore.Height, TextureStore.PackedData.Num(), TotalBlobs, TextureStore.PixelFormat, TextureStore.bIsZipped/*, TextureStore.bJPG*/);
+	InitTextureSend(TextureStore.Width, TextureStore.Height, TextureStore.PackedData.Num(), TotalBlobs, TextureStore.PixelFormat, TextureStore.bIsZipped);
 
 }
 
@@ -480,7 +575,8 @@ void ARenderTargetReplicationProxy::SendNextDataBlob()
 	if (BlobNum <= TotalBlobs)
 	{
 		TArray<uint8> BlobStore;
-		int32 BlobLen = (BlobNum == TotalBlobs ? TextureStore.PackedData.Num() % TextureBlobSize : TextureBlobSize);
+		// The last blob holds the remainder, which is a full blob when the data size is an exact multiple of the blob size
+		int32 BlobLen = FMath::Min(TextureBlobSize, TextureStore.PackedData.Num() - ((BlobNum - 1) * TextureBlobSize));
 
 
 		BlobStore.AddUninitialized(BlobLen);
@@ -536,8 +632,6 @@ void ARenderTargetReplicationProxy::ReceiveTextureBlob_Implementation(const TArr
 
 	if (BlobNumber == BlobNum)
 	{
-		Ack_ReceiveTextureBlob(BlobNum);
-
 		// We finished, unpack and display
 		if (IsValid(OwningManager))
 		{
@@ -557,39 +651,46 @@ void ARenderTargetReplicationProxy::ReceiveTextureBlob_Implementation(const TArr
 
 }
 
-bool ARenderTargetReplicationProxy::Ack_ReceiveTextureBlob_Validate(int32 BlobCount)
-{
-	return true;
-}
-
-void ARenderTargetReplicationProxy::Ack_ReceiveTextureBlob_Implementation(int32 BlobCount)
-{
-	// Send next data blob
-	//SendNextDataBlob();
-
-}
-
 void UVRRenderTargetManager::UpdateRelevancyMap()
 {
 	AActor* myOwner = GetOwner();
 
 	for (int i = NetRelevancyLog.Num() - 1; i >= 0; i--)
 	{
-		if (!IsValid(NetRelevancyLog[i].PC) || NetRelevancyLog[i].PC->IsLocalController() || !NetRelevancyLog[i].PC->GetPawn())
+		// Pawnless players keep their proxy (recreating it resends the texture), a destroyed proxy gets recreated below
+		if (!IsValid(NetRelevancyLog[i].PC) || NetRelevancyLog[i].PC->IsLocalController() || !IsValid(NetRelevancyLog[i].ReplicationProxy))
 		{
-			NetRelevancyLog[i].ReplicationProxy->Destroy();
+			if (IsValid(NetRelevancyLog[i].ReplicationProxy))
+			{
+				NetRelevancyLog[i].ReplicationProxy->Destroy();
+			}
+
 			NetRelevancyLog.RemoveAt(i);
 		}
 		else
 		{
-			if (APawn* pawn = NetRelevancyLog[i].PC->GetPawn())
+			APlayerController* LogPC = NetRelevancyLog[i].PC.Get();
+			bool bStillRelevant = true;
+
+			if (APawn* pawn = LogPC->GetPawn())
 			{
-				if (!myOwner->IsNetRelevantFor(NetRelevancyLog[i].PC.Get(), pawn, pawn->GetActorLocation()))
-				{
-					NetRelevancyLog[i].bIsRelevant = false;
-					NetRelevancyLog[i].bIsDirty = false;
-					//NetRelevancyLog.RemoveAt(i);
-				}
+				bStillRelevant = myOwner->IsNetRelevantFor(LogPC, pawn, pawn->GetActorLocation());
+			}
+			else
+			{
+				// No pawn, use the view target and view point like net relevancy does
+				AActor* ViewTarget = LogPC->GetViewTarget();
+				FVector ViewLocation = FVector::ZeroVector;
+				FRotator ViewRotation = FRotator::ZeroRotator;
+				LogPC->GetPlayerViewPoint(ViewLocation, ViewRotation);
+				bStillRelevant = myOwner->IsNetRelevantFor(LogPC, ViewTarget ? ViewTarget : LogPC, ViewLocation);
+			}
+
+			if (!bStillRelevant)
+			{
+				NetRelevancyLog[i].bIsRelevant = false;
+				NetRelevancyLog[i].bIsDirty = false;
+				//NetRelevancyLog.RemoveAt(i);
 			}
 		}
 	}
@@ -627,8 +728,9 @@ void UVRRenderTargetManager::UpdateRelevancyMap()
 						{
 							RenderProxy->OwnersID = ++OwnerIDCounter;
 							RenderProxy->OwningManager = this;
-							RenderProxy->MaxBytesPerSecondRate = MaxBytesPerSecondRate;
-							RenderProxy->TextureBlobSize = TextureBlobSize;
+							// Both are divisors in the blob send logic
+							RenderProxy->MaxBytesPerSecondRate = FMath::Max(MaxBytesPerSecondRate, 1);
+							RenderProxy->TextureBlobSize = FMath::Max(TextureBlobSize, 1);
 							UGameplayStatics::FinishSpawningActor(RenderProxy, NewTransform);
 						}
 
@@ -669,7 +771,7 @@ void UVRRenderTargetManager::UpdateRelevancyMap()
 
 bool UVRRenderTargetManager::DeCompressRenderTarget2D()
 {
-	if (!RenderTarget)
+	if (!IsValid(RenderTarget))
 		return false;
 
 	RenderTargetStore.UnPackData();
@@ -677,8 +779,14 @@ bool UVRRenderTargetManager::DeCompressRenderTarget2D()
 
 	int32 Width = RenderTargetStore.Width;
 	int32 Height = RenderTargetStore.Height;
-	EPixelFormat PixelFormat = RenderTargetStore.PixelFormat;
-	uint8 PixelFormat8 = 0;
+
+	// Must decode to exactly one pixel per texel, the copy into the texture mip below relies on it
+	if (Width <= 0 || Height <= 0 || Width > VRRenderTargetMaxReplicatedDimension || Height > VRRenderTargetMaxReplicatedDimension || RenderTargetStore.UnpackedData.Num() != Width * Height)
+	{
+		UE_LOGF(LogTemp, Warning, "VRRenderTargetManager: discarded a received render target, the data did not decode to the expected size");
+		RenderTargetStore.UnpackedData.Reset();
+		return false;
+	}
 
 	TArray<FColor> FinalColorData;
 	FinalColorData.AddUninitialized(RenderTargetStore.UnpackedData.Num());
@@ -688,7 +796,6 @@ bool UVRRenderTargetManager::DeCompressRenderTarget2D()
 	ColorVal.A = 0xFF;
 	for (uint16 CompColor : RenderTargetStore.UnpackedData)
 	{
-		//CompColor.FillTo(ColorVal);
 		ColorVal.R = CompColor << 3;
 		ColorVal.G = CompColor >> 5 << 2;
 		ColorVal.B = CompColor >> 11 << 3;
@@ -699,6 +806,11 @@ bool UVRRenderTargetManager::DeCompressRenderTarget2D()
 	// Write this to a texture2d
 	UTexture2D* RenderBase = UTexture2D::CreateTransient(Width, Height, PF_R8G8B8A8);// RenderTargetStore.PixelFormat);
 
+	if (!RenderBase)
+	{
+		return false;
+	}
+
 	// Switched to a Memcpy instead of byte by byte transer
 	uint8* MipData = (uint8*)RenderBase->GetPlatformData()->Mips[0].BulkData.Lock(LOCK_READ_WRITE);
 	FMemory::Memcpy(MipData, (void*)FinalColorData.GetData(), FinalColorData.Num() * sizeof(FColor));
@@ -708,33 +820,8 @@ bool UVRRenderTargetManager::DeCompressRenderTarget2D()
 	RenderBase->GetPlatformData()->SetNumSlices(1);
 	RenderBase->NeverStream = true;
 	RenderBase->SRGB = true;
-	//Avatar->CompressionSettings = TC_EditorIcon;
 
 	RenderBase->UpdateResource();
-
-	/*uint32 size = sizeof(FColor);
-
-	uint8* pData = new uint8[FinalColorData.Num() * sizeof(FColor)];
-	FMemory::Memcpy(pData, (void*)FinalColorData.GetData(), FinalColorData.Num() * sizeof(FColor));
-
-	UTexture2D* TexturePtr = RenderBase;
-	const uint8* TextureData = pData;
-	ENQUEUE_RENDER_COMMAND(VRRenderTargetManager_FillTexture)(
-		[TexturePtr, TextureData](FRHICommandList& RHICmdList)
-		{
-			FUpdateTextureRegion2D region;
-			region.SrcX = 0;
-			region.SrcY = 0;
-			region.DestX = 0;
-			region.DestY = 0;
-			region.Width = TexturePtr->GetSizeX();// TEX_WIDTH;
-			region.Height = TexturePtr->GetSizeY();//TEX_HEIGHT;
-
-			FTexture2DResource* resource = (FTexture2DResource*)TexturePtr->Resource;
-			RHIUpdateTexture2D(resource->GetTexture2DRHI(), 0, region, region.Width * GPixelFormats[TexturePtr->GetPixelFormat()].BlockBytes, TextureData);
-			delete[] TextureData;
-		});*/
-
 
 	// Using this as it saves custom implementation
 
@@ -744,7 +831,14 @@ bool UVRRenderTargetManager::DeCompressRenderTarget2D()
 	FTextureRenderTargetResource* RenderTargetResource = RenderTarget->GameThread_GetRenderTargetResource();
 
 	// Retrieve a UCanvas form the world to avoid creating a new one each time
-	UCanvas* CanvasToUse = World->GetCanvasForDrawMaterialToRenderTarget();
+	UCanvas* CanvasToUse = World ? World->GetCanvasForDrawMaterialToRenderTarget() : nullptr;
+
+	if (!RenderTargetResource || !CanvasToUse)
+	{
+		RenderBase->ReleaseResource();
+		RenderBase->MarkAsGarbage();
+		return false;
+	}
 
 	// Creates a new FCanvas for rendering
 	FCanvas RenderCanvas(
@@ -781,130 +875,157 @@ bool UVRRenderTargetManager::DeCompressRenderTarget2D()
 void UVRRenderTargetManager::QueueImageStore()
 {
 
-	if (!bInitiallyReplicateTexture || !RenderTarget || bIsStoringImage || GetNetMode() == ENetMode::NM_DedicatedServer)
+	if (!bInitiallyReplicateTexture || !IsValid(RenderTarget) || bIsStoringImage || GetNetMode() == ENetMode::NM_DedicatedServer)
 	{
 		return;
 	}
 
-	bIsStoringImage = true;
+	// Nothing drawn since the stored snapshot, send that instead of reading the render target back again
+	if (!bRenderTargetChangedSinceStore && RenderTargetStore.PackedData.Num() > 0)
+	{
+		SendStoredImageToDirtyClients();
+		return;
+	}
 
-	// Init new RenderRequest
-	FRenderDataStore* renderData = new FRenderDataStore();
+	FTextureRenderTargetResource* RenderTargetResource = RenderTarget->GameThread_GetRenderTargetResource();
 
-	// Get RenderContext
-	FTextureRenderTargetResource* renderTargetResource = RenderTarget->GameThread_GetRenderTargetResource();
-
-	if (!renderTargetResource)
+	if (!RenderTargetResource)
 		return;
 
-	renderData->Size2D = renderTargetResource->GetSizeXY();
-	renderData->PixelFormat = RenderTarget->GetFormat();
+	TSharedPtr<FVRRenderTargetReadbackRequest, ESPMode::ThreadSafe> Request = MakeShared<FVRRenderTargetReadbackRequest, ESPMode::ThreadSafe>();
+	Request->Size = RenderTargetResource->GetSizeXY();
 
-	struct FReadSurfaceContext {
-		FRenderTarget* SrcRenderTarget;
-		TArray<FColor>* OutData;
-		FIntRect Rect;
-		FReadSurfaceDataFlags Flags;
-	};
+	// Copy to a staging texture that the tick polls, no render thread stall waiting on the GPU
+	ENQUEUE_RENDER_COMMAND(VRRenderTargetManager_EnqueueReadback)(
+		[Request, RenderTargetResource](FRHICommandListImmediate& RHICmdList)
+		{
+			FRHITexture* SourceTexture = RenderTargetResource->GetRenderTargetTexture();
+			if (!SourceTexture)
+			{
+				Request->State = FVRRenderTargetReadbackRequest::EState::Failed;
+				return;
+			}
 
-	// Setup GPU command
-	FReadSurfaceContext readSurfaceContext =
-	{
-		renderTargetResource,
-		&(renderData->ColorData),
-		FIntRect(0,0,renderTargetResource->GetSizeXY().X, renderTargetResource->GetSizeXY().Y),
-		FReadSurfaceDataFlags(RCM_UNorm, CubeFace_MAX)
-	};
-
-	ENQUEUE_RENDER_COMMAND(SceneDrawCompletion)(
-		[readSurfaceContext](FRHICommandListImmediate& RHICmdList) {
-			RHICmdList.ReadSurfaceData(
-				readSurfaceContext.SrcRenderTarget->GetRenderTargetTexture(),
-				readSurfaceContext.Rect,
-				*readSurfaceContext.OutData,
-				readSurfaceContext.Flags
-			);
+			Request->PixelFormat = SourceTexture->GetFormat();
+			Request->Readback = MakeUnique<FRHIGPUTextureReadback>(TEXT("VRRenderTargetManagerReadback"));
+			RHICmdList.Transition(FRHITransitionInfo(SourceTexture, ERHIAccess::Unknown, ERHIAccess::CopySrc));
+			Request->Readback->EnqueueCopy(RHICmdList, SourceTexture);
+			RHICmdList.Transition(FRHITransitionInfo(SourceTexture, ERHIAccess::CopySrc, ERHIAccess::SRVMask));
 		});
 
-	// Notify new task in RenderQueue
-	RenderDataQueue.Enqueue(renderData);
+	PendingReadback = Request;
+	bIsStoringImage = true;
 
-	// Set RenderCommandFence
-	renderData->RenderFence.BeginFence();
+	// Anything drawn from here on is not part of this snapshot
+	bRenderTargetChangedSinceStore = false;
 
 	this->SetComponentTickEnabled(true);
+}
+
+void UVRRenderTargetManager::ReleasePendingReadback()
+{
+	if (PendingReadback.IsValid())
+	{
+		// Released on the render thread after any command still using it
+		ENQUEUE_RENDER_COMMAND(VRRenderTargetManager_ReleaseReadback)(
+			[Request = MoveTemp(PendingReadback)](FRHICommandListImmediate& RHICmdList) mutable
+			{
+				Request.Reset();
+			});
+
+		PendingReadback.Reset();
+	}
+}
+
+void UVRRenderTargetManager::SendStoredImageToDirtyClients()
+{
+	for (int i = NetRelevancyLog.Num() - 1; i >= 0; i--)
+	{
+		if (NetRelevancyLog[i].bIsDirty && IsValid(NetRelevancyLog[i].PC) && !NetRelevancyLog[i].PC->IsLocalController())
+		{
+			if (IsValid(NetRelevancyLog[i].ReplicationProxy))
+			{
+				NetRelevancyLog[i].ReplicationProxy->TextureStore = RenderTargetStore;
+				NetRelevancyLog[i].ReplicationProxy->SendInitMessage();
+				NetRelevancyLog[i].bIsDirty = false;
+			}
+		}
+	}
 }
 
 void UVRRenderTargetManager::TickComponent(float DeltaTime, enum ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
-	// Read pixels once RenderFence is completed
-	if (!bInitiallyReplicateTexture || RenderDataQueue.IsEmpty() || GetNetMode() == ENetMode::NM_DedicatedServer)
-	{
-		SetComponentTickEnabled(false);
-	}
-	else
-	{
-		// Peek the next RenderRequest from queue
-		FRenderDataStore* nextRenderData;
-		RenderDataQueue.Peek(nextRenderData);
+	using EReadbackState = FVRRenderTargetReadbackRequest::EState;
 
-		if (nextRenderData)
+	if (!bInitiallyReplicateTexture || !PendingReadback.IsValid() || GetNetMode() == ENetMode::NM_DedicatedServer || PendingReadback->State == EReadbackState::Failed)
+	{
+		if (PendingReadback.IsValid())
 		{
-			if (nextRenderData->RenderFence.IsFenceComplete())
+			if (PendingReadback->State == EReadbackState::Failed)
 			{
-				bIsStoringImage = false;
-				RenderTargetStore.Reset();
-				uint32 SizeOfData = nextRenderData->ColorData.Num();
-
-				RenderTargetStore.UnpackedData.Reset(SizeOfData);
-				RenderTargetStore.UnpackedData.AddUninitialized(SizeOfData);
-
-				uint16 ColorVal = 0;
-				uint32 Counter = 0;
-
-				// Convert to 16bit color
-				for (FColor col : nextRenderData->ColorData)
-				{
-					ColorVal = (col.R >> 3) << 11 | (col.G >> 2) << 5 | (col.B >> 3);
-					RenderTargetStore.UnpackedData[Counter++] = ColorVal;
-				}
-
-				FIntPoint Size2D = nextRenderData->Size2D;
-				RenderTargetStore.Width = Size2D.X;
-				RenderTargetStore.Height = Size2D.Y;
-				RenderTargetStore.PixelFormat = nextRenderData->PixelFormat;
-				RenderTargetStore.PackData();
-
-
-//#if WITH_PUSH_MODEL
-				//MARK_PROPERTY_DIRTY_FROM_NAME(UVRRenderTargetManager, RenderTargetStore, this);
-//#endif
-
-
-				// Delete the first element from RenderQueue
-				RenderDataQueue.Pop();
-				delete nextRenderData;
-
-				for (int i = NetRelevancyLog.Num() - 1; i >= 0; i--)
-				{
-					if (NetRelevancyLog[i].bIsDirty && IsValid(NetRelevancyLog[i].PC) && !NetRelevancyLog[i].PC->IsLocalController())
-					{
-						if (IsValid(NetRelevancyLog[i].ReplicationProxy))
-						{
-							NetRelevancyLog[i].ReplicationProxy->TextureStore = RenderTargetStore;
-							NetRelevancyLog[i].ReplicationProxy->SendInitMessage();
-							NetRelevancyLog[i].bIsDirty = false;
-						}
-					}
-				}
-
-
+				UE_LOGF(LogTemp, Warning, "VRRenderTargetManager: failed to read back the render target for late joining clients");
 			}
+
+			// Nothing was stored, the next request has to read the render target again
+			bRenderTargetChangedSinceStore = true;
 		}
+
+		ReleasePendingReadback();
+		bIsStoringImage = false;
+		SetComponentTickEnabled(false);
+		return;
 	}
 
+	if (PendingReadback->State == EReadbackState::Pending)
+	{
+		// Ask the render thread to check the staging copy, one poll in flight at a time
+		if (!PendingReadback->bPollInFlight.exchange(true))
+		{
+			ENQUEUE_RENDER_COMMAND(VRRenderTargetManager_PollReadback)(
+				[Request = PendingReadback](FRHICommandListImmediate& RHICmdList)
+				{
+					if (Request->Readback.IsValid() && Request->Readback->IsReady())
+					{
+						int32 RowPitchInPixels = 0;
+						int32 BufferHeight = 0;
+						const uint8* Data = static_cast<const uint8*>(Request->Readback->Lock(RowPitchInPixels, &BufferHeight));
+
+						const bool bValidLayout = Data && RowPitchInPixels >= Request->Size.X && (BufferHeight == 0 || BufferHeight >= Request->Size.Y);
+						const bool bConverted = bValidLayout && VRRenderTargetReadback::ConvertTo565(Request->PixelFormat, Request->Size.X, Request->Size.Y, Data,
+							(uint32)RowPitchInPixels * GPixelFormats[Request->PixelFormat].BlockBytes, Request->Pixels565);
+
+						if (Data)
+						{
+							Request->Readback->Unlock();
+						}
+
+						// Frees the staging texture here on the render thread
+						Request->Readback.Reset();
+						Request->State = bConverted ? EReadbackState::Complete : EReadbackState::Failed;
+					}
+
+					Request->bPollInFlight = false;
+				});
+		}
+
+		return;
+	}
+
+	// Snapshot is ready (already 16bit color), pack and send it
+	TSharedPtr<FVRRenderTargetReadbackRequest, ESPMode::ThreadSafe> Request = MoveTemp(PendingReadback);
+	bIsStoringImage = false;
+
+	RenderTargetStore.Reset();
+	RenderTargetStore.UnpackedData = MoveTemp(Request->Pixels565);
+	RenderTargetStore.Width = Request->Size.X;
+	RenderTargetStore.Height = Request->Size.Y;
+	RenderTargetStore.PixelFormat = Request->PixelFormat;
+	RenderTargetStore.PackData();
+
+	SendStoredImageToDirtyClients();
+	SetComponentTickEnabled(false);
 }
 
 void UVRRenderTargetManager::BeginPlay()
@@ -921,16 +1042,9 @@ void UVRRenderTargetManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
 	Super::EndPlay(EndPlayReason);
 
-	FRenderDataStore* Store = nullptr;
-	while (!RenderDataQueue.IsEmpty())
-	{
-		RenderDataQueue.Dequeue(Store);
-
-		if (Store)
-		{
-			delete Store;
-		}
-	}
+	// Handed to the render thread so an in flight readback can't write into freed memory
+	ReleasePendingReadback();
+	bIsStoringImage = false;
 
 	if (GetNetMode() < ENetMode::NM_Client)
 		GetWorld()->GetTimerManager().ClearTimer(NetRelevancyTimer_Handle);
@@ -1042,7 +1156,7 @@ bool UVRRenderTargetManager::GenerateTrisFromBoxPlaneIntersection(UPrimitiveComp
 	float Time;
 
 	FVector2D HalfPlane = PlaneSize / 2.f;
-	FVector2D PtCenter;
+	FVector2D PtCenter = FVector2D::ZeroVector;
 	FVector2D NewPt;
 	FVector PlanePoint;
 	int CenterCount = 0;
@@ -1092,7 +1206,7 @@ bool UVRRenderTargetManager::GenerateTrisFromBoxPlaneIntersection(UPrimitiveComp
 
 		FORCEINLINE bool operator()(const FVector2D& A, const FVector2D& B) const
 		{
-			if (A.Y - CenterPoint.X >= 0 && B.X - CenterPoint.X < 0)
+			if (A.X - CenterPoint.X >= 0 && B.X - CenterPoint.X < 0)
 				return true;
 			if (A.X - CenterPoint.X < 0 && B.X - CenterPoint.X >= 0)
 				return false;
@@ -1103,7 +1217,7 @@ bool UVRRenderTargetManager::GenerateTrisFromBoxPlaneIntersection(UPrimitiveComp
 			}
 
 			// compute the cross product of vectors (center -> a) x (center -> b)
-			int det = (A.X - CenterPoint.X) * (B.Y - CenterPoint.Y) - (B.X - CenterPoint.X) * (A.Y - CenterPoint.Y);
+			const double det = (A.X - CenterPoint.X) * (B.Y - CenterPoint.Y) - (B.X - CenterPoint.X) * (A.Y - CenterPoint.Y);
 			if (det < 0)
 				return true;
 			if (det > 0)
@@ -1111,8 +1225,8 @@ bool UVRRenderTargetManager::GenerateTrisFromBoxPlaneIntersection(UPrimitiveComp
 
 			// points a and b are on the same line from the center
 			// check which point is closer to the center
-			int d1 = (A.X - CenterPoint.X) * (A.X - CenterPoint.X) + (A.Y - CenterPoint.Y) * (A.Y - CenterPoint.Y);
-			int d2 = (B.X - CenterPoint.X) * (B.X - CenterPoint.X) + (B.Y - CenterPoint.Y) * (B.Y - CenterPoint.Y);
+			const double d1 = (A.X - CenterPoint.X) * (A.X - CenterPoint.X) + (A.Y - CenterPoint.Y) * (A.Y - CenterPoint.Y);
+			const double d2 = (B.X - CenterPoint.X) * (B.X - CenterPoint.X) + (B.Y - CenterPoint.Y) * (B.Y - CenterPoint.Y);
 			return d1 > d2;
 		}
 	};
@@ -1147,34 +1261,17 @@ void FBPVRReplicatedTextureStore::PackData()
 		RLE_Funcs::RLEEncodeBuffer<uint16>(UnpackedData.GetData(), UnpackedData.Num(), &TmpPacked);
 		UnpackedData.Reset();
 
-		/*if (TmpPacked.Num() > 30000)
-		{
-			IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
-			TSharedPtr<IImageWrapper> imageWrapper = ImageWrapperModule.CreateImageWrapper(EImageFormat::JPEG);
-
-			imageWrapper->SetRaw(UnpackedData.GetData(), UnpackedData.Num(), Width, Height, ERGBFormat::RGBA, 8);
-			const TArray64<uint8>& ImgData = imageWrapper->GetCompressed(1);
-
-
-			PackedData.Reset(ImgData.Num());
-			PackedData.AddUninitialized(ImgData.Num());
-			FMemory::Memcpy(PackedData.GetData(), ImgData.GetData(), ImgData.Num());
-			bJPG = true;
-			bIsZipped = false;
-		}
-		else */if (TmpPacked.Num() > 512)
+		if (TmpPacked.Num() > 512)
 		{
 			FArchiveSaveCompressedProxy Compressor(PackedData, NAME_Zlib, COMPRESS_BiasSpeed);
 			Compressor << TmpPacked;
 			Compressor.Flush();
 			bIsZipped = true;
-			//bJPG = false;
 		}
 		else
 		{
 			PackedData = TmpPacked;
 			bIsZipped = false;
-			//bJPG = false;
 		}
 	}
 }
@@ -1185,33 +1282,27 @@ void FBPVRReplicatedTextureStore::UnPackData()
 	if (PackedData.Num() > 0)
 	{
 
-		/*if (bJPG)
-		{
-			IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
-			TSharedPtr<IImageWrapper> imageWrapper = ImageWrapperModule.CreateImageWrapper(EImageFormat::JPEG);
-			
+		// Never decode past the texture size, a corrupt stream is then rejected by the size check in DeCompressRenderTarget2D
+		const uint32 MaxDecodeCount = (uint32)FMath::Min<uint64>((uint64)Width * (uint64)Height, MAX_uint32);
 
-			if (imageWrapper.IsValid() && (PackedData.Num() > 0) && imageWrapper->SetCompressed(PackedData.GetData(), PackedData.Num()))
-			{
-				Width = imageWrapper->GetWidth();
-				Height = imageWrapper->GetHeight();
-
-				if (imageWrapper->GetRaw(ERGBFormat::BGRA, 8, UnpackedData))
-				{
-					//bSucceeded = true;
-				}
-			}
-		}
-		else */if (bIsZipped)
+		if (bIsZipped)
 		{
 			TArray<uint8> RLEEncodedData;
 			FArchiveLoadCompressedProxy DataArchive(PackedData, NAME_Zlib);
 			DataArchive << RLEEncodedData;
-			RLE_Funcs::RLEDecodeLine<uint16>(&RLEEncodedData, &UnpackedData, true);
+
+			if (DataArchive.IsError())
+			{
+				UnpackedData.Reset();
+			}
+			else
+			{
+				RLE_Funcs::RLEDecodeLine<uint16>(&RLEEncodedData, &UnpackedData, true, MaxDecodeCount);
+			}
 		}
 		else
 		{
-			RLE_Funcs::RLEDecodeLine<uint16>(&PackedData, &UnpackedData, true);
+			RLE_Funcs::RLEDecodeLine<uint16>(&PackedData, &UnpackedData, true, MaxDecodeCount);
 		}
 
 		PackedData.Reset();
@@ -1224,15 +1315,12 @@ bool FBPVRReplicatedTextureStore::NetSerialize(FArchive& Ar, class UPackageMap* 
 {
 	bOutSuccess = true;
 
-	//Ar.SerializeBits(&bIsJPG, 1);
 	Ar.SerializeBits(&bIsZipped, 1);
 	Ar.SerializeIntPacked(Width);
 	Ar.SerializeIntPacked(Height);
 	Ar.SerializeBits(&PixelFormat, 8);
 
 	Ar << PackedData;
-
-	//uint32 UncompressedBufferSize = PackedData.Num();
 
 	return bOutSuccess;
 }
@@ -1242,175 +1330,109 @@ bool FBPVRReplicatedTextureStore::NetSerialize(FArchive& Ar, class UPackageMap* 
 
 // Followed by a count of the following voxels
 template <typename DataType>
-void RLE_Funcs::RLEDecodeLine(TArray<uint8>* LineToDecode, TArray<DataType>* DecodedLine, bool bCompressed)
+void RLE_Funcs::RLEDecodeLine(TArray<uint8>* LineToDecode, TArray<DataType>* DecodedLine, bool bCompressed, uint32 MaxDecodedNum)
 {
 	if (!LineToDecode || !DecodedLine)
 		return;
 
-	RLEDecodeLine(LineToDecode->GetData(), LineToDecode->Num(), DecodedLine, bCompressed);
+	RLEDecodeLine(LineToDecode->GetData(), LineToDecode->Num(), DecodedLine, bCompressed, MaxDecodedNum);
 }
 
 // Followed by a count of the following voxels
+// Bounds checked against the input and MaxDecodedNum, a malformed stream stops decoding early (callers validate the final size)
 template <typename DataType>
-void RLE_Funcs::RLEDecodeLine(const uint8* LineToDecode, uint32 Num, TArray<DataType>* DecodedLine, bool bCompressed)
+void RLE_Funcs::RLEDecodeLine(const uint8* LineToDecode, uint32 Num, TArray<DataType>* DecodedLine, bool bCompressed, uint32 MaxDecodedNum)
 {
+	if (!LineToDecode || !DecodedLine)
+		return;
+
+	const uint32 incr = sizeof(DataType);
+
 	if (!bCompressed)
 	{
-		DecodedLine->Empty(Num / sizeof(DataType));
-		DecodedLine->AddUninitialized(Num / sizeof(DataType));
-		FMemory::Memcpy(DecodedLine->GetData(), LineToDecode, Num);
+		const uint32 Count = FMath::Min<uint32>(Num / incr, MaxDecodedNum);
+		DecodedLine->Empty(Count);
+		DecodedLine->AddUninitialized(Count);
+		FMemory::Memcpy(DecodedLine->GetData(), LineToDecode, Count * incr);
 		return;
 	}
 
-	const uint8* StartLoc = LineToDecode;
-	const uint8* EndLoc = StartLoc + Num;
-	uint8 incr = sizeof(DataType);
+	const uint8* loc = LineToDecode;
+	const uint8* EndLoc = LineToDecode + Num;
 
-	DataType ValToWrite = *((DataType*)LineToDecode); // This is just to prevent stupid compiler warnings without disabling them
+	DataType ValToWrite{};
 
 	DecodedLine->Empty();
 
-	uint8 RLE_FLAG;
-	uint32 Length32;
-	uint32 Length8;
-	uint32 Length16;
-	int origLoc;
-
-	for (const uint8* loc = StartLoc; loc < EndLoc;)
+	while (loc < EndLoc)
 	{
-		RLE_FLAG = *loc >> 4; // Get the RLE flag from the first 4 bits of the first byte
+		const uint8 RLE_FLAG = *loc >> 4; // Get the RLE flag from the first 4 bits of the first byte
 
-		switch (RLE_FLAG)
+		// Flags 1-9: compressed / not compressed / continue run, each with a 1, 2 or 3 byte header (4 bit flag + 4/12/20 bit length - 1)
+		if (RLE_FLAG < RLE_Flags::RLE_CompressedByte || RLE_FLAG > RLE_Flags::RLE_ContinueRun24)
 		{
-		case RLE_Flags::RLE_CompressedByte:
+			// Unknown flag, the stream is corrupt
+			break;
+		}
+
+		const uint32 HeaderBytes = ((RLE_FLAG - 1) % 3) + 1;
+		if ((uint32)(EndLoc - loc) < HeaderBytes)
 		{
-			Length8 = (*loc & ~0xF0) + 1;
-			loc++;
-			ValToWrite = *((DataType*)loc);
-			loc += incr;
+			break;
+		}
 
-			origLoc = DecodedLine->AddUninitialized(Length8);
+		uint32 Length = 0;
+		if (HeaderBytes == 1)
+		{
+			Length = (uint32)(*loc & 0x0F) + 1;
+		}
+		else if (HeaderBytes == 2)
+		{
+			Length = (((uint32)(*loc & 0x0F)) << 8 | (uint32)loc[1]) + 1;
+		}
+		else
+		{
+			Length = (((uint32)(*loc & 0x0F)) << 16 | ((uint32)loc[1]) << 8 | (uint32)loc[2]) + 1;
+		}
+		loc += HeaderBytes;
 
-			for (uint32 i = origLoc; i < origLoc + Length8; i++)
+		if ((uint64)DecodedLine->Num() + Length > (uint64)MaxDecodedNum)
+		{
+			break;
+		}
+
+		const uint32 RunType = (RLE_FLAG - 1) / 3; // 0 = compressed run, 1 = not compressed, 2 = continue previous run
+
+		if (RunType == 1)
+		{
+			if ((uint64)(EndLoc - loc) < (uint64)Length * incr)
 			{
-				(*DecodedLine)[i] = ValToWrite;
+				break;
 			}
 
-		}break;
-		case RLE_Flags::RLE_CompressedShort:
+			const int32 origLoc = DecodedLine->AddUninitialized(Length);
+			FMemory::Memcpy(DecodedLine->GetData() + origLoc, loc, Length * incr);
+			loc += Length * incr;
+		}
+		else
 		{
-			Length16 = (((uint16)(*loc & ~0xF0)) << 8 | (*(loc + 1))) + 1;
-			loc += 2;
-			ValToWrite = *((DataType*)loc);
-			loc += incr;
-
-			origLoc = DecodedLine->AddUninitialized(Length16);
-
-			for (uint32 i = origLoc; i < origLoc + Length16; i++)
+			if (RunType == 0)
 			{
-				(*DecodedLine)[i] = ValToWrite;
-			}
+				if ((uint32)(EndLoc - loc) < incr)
+				{
+					break;
+				}
 
-		}break;
-		case RLE_Flags::RLE_Compressed24:
-		{
-			Length32 = (((uint32)(*loc & ~0xF0)) << 16 | ((uint32)(*(loc + 1))) << 8 | (uint32)(*(loc + 2))) + 1;
-			loc += 3;
-			ValToWrite = *((DataType*)loc);
-			loc += incr;
-
-			origLoc = DecodedLine->AddUninitialized(Length32);
-
-			for (uint32 i = origLoc; i < origLoc + Length32; i++)
-			{
-				(*DecodedLine)[i] = ValToWrite;
-			}
-
-		}break;
-
-		case RLE_Flags::RLE_NotCompressedByte:
-		{
-			Length8 = (*loc & ~0xF0) + 1;
-			loc++;
-
-			origLoc = DecodedLine->AddUninitialized(Length8);
-
-			for (uint32 i = origLoc; i < origLoc + Length8; i++)
-			{
-				(*DecodedLine)[i] = *((DataType*)loc);
+				FMemory::Memcpy(&ValToWrite, loc, incr);
 				loc += incr;
 			}
 
-		}break;
-		case RLE_Flags::RLE_NotCompressedShort:
-		{
-			Length16 = (((uint16)(*loc & ~0xF0)) << 8 | (*(loc + 1))) + 1;
-			loc += 2;
-
-			origLoc = DecodedLine->AddUninitialized(Length16);
-
-			for (uint32 i = origLoc; i < origLoc + Length16; i++)
+			const int32 origLoc = DecodedLine->AddUninitialized(Length);
+			DataType* WritePtr = DecodedLine->GetData() + origLoc;
+			for (uint32 i = 0; i < Length; i++)
 			{
-				(*DecodedLine)[i] = *((DataType*)loc);
-				loc += incr;
+				WritePtr[i] = ValToWrite;
 			}
-
-		}break;
-		case RLE_Flags::RLE_NotCompressed24:
-		{
-			Length32 = (((uint32)(*loc & ~0xF0)) << 16 | ((uint32)(*(loc + 1))) << 8 | ((uint32)(*(loc + 2)))) + 1;
-			loc += 3;
-
-			origLoc = DecodedLine->AddUninitialized(Length32);
-
-			for (uint32 i = origLoc; i < origLoc + Length32; i++)
-			{
-				(*DecodedLine)[i] = *((DataType*)loc);
-				loc += incr;
-			}
-
-		}break;
-
-		case RLE_Flags::RLE_ContinueRunByte:
-		{
-			Length8 = (*loc & ~0xF0) + 1;
-			loc++;
-
-			origLoc = DecodedLine->AddUninitialized(Length8);
-
-			for (uint32 i = origLoc; i < origLoc + Length8; i++)
-			{
-				(*DecodedLine)[i] = ValToWrite;
-			}
-
-		}break;
-		case RLE_Flags::RLE_ContinueRunShort:
-		{
-			Length16 = (((uint16)(*loc & ~0xF0)) << 8 | (*(loc + 1))) + 1;
-			loc += 2;
-
-			origLoc = DecodedLine->AddUninitialized(Length16);
-
-			for (uint32 i = origLoc; i < origLoc + Length16; i++)
-			{
-				(*DecodedLine)[i] = ValToWrite;
-			}
-
-		}break;
-		case RLE_Flags::RLE_ContinueRun24:
-		{
-			Length32 = (((uint32)(*loc & ~0xF0)) << 16 | ((uint32)(*(loc + 1))) << 8 | (*(loc + 2))) + 1;
-			loc += 3;
-
-			origLoc = DecodedLine->AddUninitialized(Length32);
-
-			for (uint32 i = origLoc; i < origLoc + Length32; i++)
-			{
-				(*DecodedLine)[i] = ValToWrite;
-			}
-
-		}break;
-
 		}
 	}
 }
@@ -2046,6 +2068,9 @@ namespace UE::Net
 
 		static constexpr bool bHasDynamicState = true;
 
+		// Texture / Material soft references can be sent as object references, Iris needs them reported
+		static constexpr bool bHasCustomNetReference = true;
+
 		class FNetSerializerRegistryDelegates final : private UE::Net::FNetSerializerRegistryDelegates
 		{
 		public:
@@ -2076,6 +2101,7 @@ namespace UE::Net
 			QuantizedType& Target = *reinterpret_cast<QuantizedType*>(Args.Target);
 
 			Target.OwnerID = Source.OwnerID;
+			ReleaseStaleDynamicState(Context, Target, (uint8)Source.OperationType);
 			Target.OperationType = (uint8)Source.OperationType;
 
 
@@ -2350,7 +2376,9 @@ namespace UE::Net
 			FNetBitStreamReader* Reader = Context.GetBitStreamReader();
 
 			Target.OwnerID = Reader->ReadBits(32);
-			Target.OperationType = Reader->ReadBits(8);
+			const uint8 NewOperationType = (uint8)Reader->ReadBits(8);
+			ReleaseStaleDynamicState(Context, Target, NewOperationType);
+			Target.OperationType = NewOperationType;
 
 
 			switch ((ERenderManagerOperationType)Target.OperationType)
@@ -2496,17 +2524,87 @@ namespace UE::Net
 				ObjMemberArgs.Source = NetSerializerValuePointer(&Source->Material);
 				ObjSerializer->CloneDynamicState(Context, ObjMemberArgs);
 
-				// Tris
-				Target->Tris.Clone(Context, Source->Tris);
-
 			}break;
 			}
+
+			// Always clone the tris, the state was memcpy'd so any allocation would otherwise be shared and double freed
+			Target->Tris.Clone(Context, Source->Tris);
 		}
 
 		static void FreeDynamicState(FNetSerializationContext& Context, const FNetFreeDynamicStateArgs& Args)
 		{
 			QuantizedType& Target = *reinterpret_cast<QuantizedType*>(Args.Source);
 			Target.Tris.Free(Context);
+
+			// The soft object references hold string allocations (asset paths) that need to be released as well
+			switch ((ERenderManagerOperationType)Target.OperationType)
+			{
+			case ERenderManagerOperationType::Op_TexDraw:
+			{
+				FreeSoftObjectRef(Context, Target.Texture);
+			}break;
+			case ERenderManagerOperationType::Op_TriDraw:
+			{
+				FreeSoftObjectRef(Context, Target.Material);
+			}break;
+			default: break;
+			}
+		}
+
+		static void CollectNetReferences(FNetSerializationContext& Context, const FNetCollectReferencesArgs& Args)
+		{
+			const QuantizedType& Source = *reinterpret_cast<const QuantizedType*>(Args.Source);
+
+			const FQuantizedSoftObjectRef* SoftRef = nullptr;
+			switch ((ERenderManagerOperationType)Source.OperationType)
+			{
+			case ERenderManagerOperationType::Op_TexDraw: SoftRef = &Source.Texture; break;
+			case ERenderManagerOperationType::Op_TriDraw: SoftRef = &Source.Material; break;
+			default: break;
+			}
+
+			if (!SoftRef)
+			{
+				return;
+			}
+
+			FNetCollectReferencesArgs CollectArgs = Args;
+			CollectArgs.NetSerializerConfig = NetSerializerConfigParam(FObjectPtrSerializerConfigPtr);
+			CollectArgs.Source = NetSerializerValuePointer(SoftRef);
+			FObjectPtrNetSerializerPtr->CollectNetReferences(Context, CollectArgs);
+		}
+
+		static void FreeSoftObjectRef(FNetSerializationContext& Context, FQuantizedSoftObjectRef& Ref)
+		{
+			FNetFreeDynamicStateArgs FreeArgs = {};
+			FreeArgs.NetSerializerConfig = NetSerializerConfigParam(FObjectPtrSerializerConfigPtr);
+			FreeArgs.Source = NetSerializerValuePointer(&Ref);
+			FObjectPtrNetSerializerPtr->FreeDynamicState(Context, FreeArgs);
+
+			// Back to a valid zero state
+			FMemory::Memzero(Ref);
+		}
+
+		// Frees dynamic state of the previous operation type before a different type is written into the same storage
+		static void ReleaseStaleDynamicState(FNetSerializationContext& Context, QuantizedType& Target, uint8 NewOperationType)
+		{
+			const ERenderManagerOperationType OldType = (ERenderManagerOperationType)Target.OperationType;
+			const ERenderManagerOperationType NewType = (ERenderManagerOperationType)NewOperationType;
+
+			if (OldType == NewType)
+			{
+				return;
+			}
+
+			if (OldType == ERenderManagerOperationType::Op_TexDraw)
+			{
+				FreeSoftObjectRef(Context, Target.Texture);
+			}
+			else if (OldType == ERenderManagerOperationType::Op_TriDraw)
+			{
+				FreeSoftObjectRef(Context, Target.Material);
+				Target.Tris.Free(Context);
+			}
 		}
 	};
 
