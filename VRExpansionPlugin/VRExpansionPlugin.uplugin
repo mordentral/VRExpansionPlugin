@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 5.8,
-  "VersionName": "5.8",
+  "Version": 5.9,
+  "VersionName": "5.9",
   "FriendlyName": "VRExpansionPlugin",
   "Description": "Adds several new VR features & components to UE4",
   "Category": "VRExpansion",
